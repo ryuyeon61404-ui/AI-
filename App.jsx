@@ -40,10 +40,11 @@ function sanitizeSvgCode(rawSvg) {
 if (!rawSvg || typeof rawSvg !== 'string') return '';
 const trimmed = rawSvg.trim();
 if (!trimmed.toLowerCase().includes('<svg')) return '';
- let clean = trimmed
+let clean = trimmed
   .replace(/<script[\s\S]*?<\/script>/gi, '')
   .replace(/\son\w+="[^"]*"/gi, '')
   .replace(/\son\w+='[^']*'/gi, '');
+
 
 
 if (!/viewBox=/i.test(clean)) {
