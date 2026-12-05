@@ -33,7 +33,8 @@ AlignLeft
 // 1. 유틸리티 및 Gemini API 연동 함수
 // ============================================================================
 
-const apiKey = ""; // 배포 환경(예: Vercel 환경변수)에서 주입해 사용하세요
+const apiKey = import.meta.env.VITE_GEMINI_API_KEY || "";
+ // 배포 환경(예: Vercel 환경변수)에서 주입해 사용하세요
 
 function sanitizeSvgCode(rawSvg) {
 if (!rawSvg || typeof rawSvg !== 'string') return '';
@@ -46,7 +47,8 @@ if (!trimmed.toLowerCase().includes('<svg')) return '';
 
 
 if (!/viewBox=/i.test(clean)) {
-clean = clean.replace(/<svg/i, '<svg viewBox="0 0 360 220"');
+clean = clean.replace(/<svg/i, '<svg viewBox="0 0 200 200"');
+
 }
 return clean;
 }
