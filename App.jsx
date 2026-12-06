@@ -33,7 +33,7 @@ import {
 // 1. 유틸리티 및 Gemini API 연동 함수
 // ============================================================================
 
-const apiKey = ""; // 배포 환경(예: Vercel 환경변수)에서 주입해 사용하세요
+const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
 
 function sanitizeSvgCode(rawSvg) {
   if (!rawSvg || typeof rawSvg !== 'string') return '';
@@ -443,6 +443,10 @@ export default function App() {
   };
 
   const generateQuiz = async () => {
+    if (!apiKey) {
+      setErrorMsg('Vercel 환경변수(VITE_GEMINI_API_KEY)가 설정되지 않았습니다.');
+      return;
+    }
     if (images.length === 0) {
       setErrorMsg('먼저 학습지, 교과서, 또는 필기노트 이미지를 1장 이상 업로드해주세요.');
       return;
@@ -570,10 +574,13 @@ export default function App() {
         }
       };
 
-      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`;
       const result = await fetchWithRetry(apiUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
         body: JSON.stringify(payload)
       });
 
@@ -696,10 +703,13 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
         }
       };
 
-      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`;
       const result = await fetchWithRetry(apiUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
         body: JSON.stringify(payload)
       });
 
@@ -1768,4 +1778,4 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
       )}
     </div>
   );
-                    }
+}
