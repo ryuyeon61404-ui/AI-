@@ -26,14 +26,88 @@ import {
   MessageSquarePlus,
   ChevronDown,
   ChevronUp,
-  AlignLeft
+  AlignLeft,
+  FolderOpen,
+  Edit3,
+  Clock,
+  Layers
 } from 'lucide-react';
 
 // ============================================================================
-// 1. 유틸리티 및 Gemini API 연동 함수
+// 1. 유틸리티, IndexedDB 보관함 및 Gemini API 연동 함수
 // ============================================================================
 
 const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
+
+const DB_NAME = 'AIStudyQuizMakerDB';
+const DB_VERSION = 1;
+const STORE_NAME = 'savedWorkbooks';
+
+function openWorkbookDB() {
+  return new Promise((resolve, reject) => {
+    if (typeof window === 'undefined' || !window.indexedDB) {
+      reject(new Error('이 브라우저는 로컬 보관함(IndexedDB)을 지원하지 않습니다.'));
+      return;
+    }
+    const request = window.indexedDB.open(DB_NAME, DB_VERSION);
+    request.onupgradeneeded = (event) => {
+      const db = event.target.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        const store = db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+        store.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function getAllSavedWorkbooks() {
+  const db = await openWorkbookDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.getAll();
+    req.onsuccess = () => {
+      const items = req.result || [];
+      items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      resolve(items);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveWorkbookToDB(workbookItem) {
+  const db = await openWorkbookDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.put(workbookItem);
+    req.onsuccess = () => resolve(workbookItem);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function deleteWorkbookFromDB(id) {
+  const db = await openWorkbookDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.delete(id);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function formatKoreanDate(timestamp) {
+  if (!timestamp) return '';
+  const d = new Date(timestamp);
+  const month = d.getMonth() + 1;
+  const day = d.getDate();
+  const hours = String(d.getHours()).padStart(2, '0');
+  const mins = String(d.getMinutes()).padStart(2, '0');
+  return `${month}월 ${day}일 ${hours}:${mins}`;
+}
 
 function sanitizeSvgCode(rawSvg) {
   if (!rawSvg || typeof rawSvg !== 'string') return '';
@@ -113,7 +187,15 @@ function getRotatedBase64(dataUrl, rotationDeg) {
   });
 }
 
-function getModeSystemInstruction(mode, totalCount, mcCount, saCount, difficulty, customRequest) {
+function getModeSystemInstruction(
+  mode,
+  totalCount,
+  mcCount,
+  saCount,
+  difficulty,
+  customRequest,
+  previousQuestions = []
+) {
   const modeSpecificRules = {
     worksheet: `
 [출제 모드: 학습지/프린트물 출제 모드]
@@ -138,11 +220,22 @@ function getModeSystemInstruction(mode, totalCount, mcCount, saCount, difficulty
 "${customRequest.trim()}"`
       : '';
 
+  const recentHistory = previousQuestions.slice(-15);
+  const previousQuestionsBlock =
+    recentHistory.length > 0
+      ? `
+[★ 기존 출제 문항 중복 회피 규칙 (매우 중요) ★]
+학생은 이미 이 학습 자료에서 아래의 문제들을 풀어보았습니다.
+아래 목록과 **동일하거나 유사한 질문, 같은 수치/조건, 같은 보기 구성이 절대 겹치지 않도록** 새로운 관점·변형된 조건·다른 개념 포인트를 적용해 출제하세요:
+${recentHistory.map((qText, idx) => `- 기존 출제 ${idx + 1}: ${qText}`).join('\n')}`
+      : '';
+
   return `당신은 대한민국 최고의 에듀테크 AI 튜터이자 출제 위원입니다.
 사용자가 업로드한 학습 자료 이미지를 철저히 분석하여 정확히 지정된 형식과 문항 수에 맞춰 시험 문제를 출제하세요.
 
 ${modeSpecificRules[mode]}
 ${customRequestBlock}
+${previousQuestionsBlock}
 
 [출제 핵심 규칙]
 1. **출제 범위 엄수**: 반드시 제공된 이미지 내의 내용과 그와 직접적으로 연결된 교과 개념 범위 안에서만 출제하세요.
@@ -298,6 +391,14 @@ export default function App() {
   const [previewModal, setPreviewModal] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
 
+  // 저장된 학습지 보관함 상태
+  const [savedWorkbooks, setSavedWorkbooks] = useState([]);
+  const [activeWorkbookId, setActiveWorkbookId] = useState(null);
+  const [workbookTitleInput, setWorkbookTitleInput] = useState('');
+  const [editingTitleId, setEditingTitleId] = useState(null);
+  const [editingTitleValue, setEditingTitleValue] = useState('');
+  const [toastMsg, setToastMsg] = useState('');
+
   const [totalQuestions, setTotalQuestions] = useState(5);
   const [mcRatio, setMcRatio] = useState(60);
   const [difficulty, setDifficulty] = useState('응용');
@@ -329,6 +430,7 @@ export default function App() {
     {
       id: 'worksheet',
       title: '학습지 / 프린트물 모드',
+      shortTitle: '학습지',
       badge: '낙서·체크 소거',
       desc: '볼펜 자국, 체크 표시, 낙서를 지우고 원본 인쇄 문제와 자료만 추출해 새 문제를 출제합니다.',
       icon: FileText,
@@ -344,6 +446,7 @@ export default function App() {
     {
       id: 'textbook',
       title: '교과서 페이지 모드',
+      shortTitle: '교과서',
       badge: '핵심 개념 집중',
       desc: '본문의 주요 용어, 인과관계, 핵심 원리를 분석해 시험 출제 1순위 문제를 만듭니다.',
       icon: BookOpen,
@@ -359,6 +462,7 @@ export default function App() {
     {
       id: 'handwriting',
       title: '손글씨 필기노트 모드',
+      shortTitle: '필기노트',
       badge: '악필·문맥 해독',
       desc: '흘려 쓴 글씨나 약어, 화살표 정리도 문맥으로 정밀 해독해 필기 기반 문제를 출제합니다.',
       icon: PenTool,
@@ -374,6 +478,20 @@ export default function App() {
   ];
 
   const currentModeObj = MODES.find((m) => m.id === mode);
+  const activeWorkbookObj = savedWorkbooks.find((w) => w.id === activeWorkbookId) || null;
+
+  const showToast = (msg) => {
+    setToastMsg(msg);
+    setTimeout(() => {
+      setToastMsg((prev) => (prev === msg ? '' : prev));
+    }, 3200);
+  };
+
+  useEffect(() => {
+    getAllSavedWorkbooks()
+      .then((list) => setSavedWorkbooks(list))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!isGenerating) {
@@ -394,6 +512,11 @@ export default function App() {
     if (validFiles.length === 0) {
       setErrorMsg('이미지 파일(JPG, PNG, WEBP 등)만 업로드할 수 있습니다.');
       return;
+    }
+
+    // 새 파일을 직접 올리면 기존 저장본 연결 해제(새 항목으로 저장되도록)
+    if (activeWorkbookId) {
+      setActiveWorkbookId(null);
     }
 
     validFiles.forEach((file) => {
@@ -431,6 +554,17 @@ export default function App() {
 
   const removeImage = (id) => {
     setImages((prev) => prev.filter((img) => img.id !== id));
+    if (images.length <= 1) {
+      setActiveWorkbookId(null);
+      setWorkbookTitleInput('');
+    }
+  };
+
+  const clearCurrentSetup = () => {
+    setImages([]);
+    setActiveWorkbookId(null);
+    setWorkbookTitleInput('');
+    setErrorMsg('');
   };
 
   const appendQuickTag = (tagText) => {
@@ -440,6 +574,66 @@ export default function App() {
       if (trimmed.includes(tagText)) return trimmed;
       return `${trimmed}, ${tagText}`;
     });
+  };
+
+  // 보관함 항목 불러오기 (새 변형 문제 출제 준비)
+  const loadWorkbookForNewQuiz = (wb) => {
+    setErrorMsg('');
+    setMode(wb.mode || 'worksheet');
+    setImages(wb.images || []);
+    setActiveWorkbookId(wb.id);
+    setWorkbookTitleInput(wb.title || '');
+    setStep('setup');
+    showToast(`'${wb.title}' 자료를 불러왔습니다. 기존 문제와 겹치지 않게 새 문제를 출제합니다!`);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  // 보관함 항목의 기존 문제 바로 다시 풀기
+  const replaySavedQuestions = (wb) => {
+    if (!wb.lastQuestions || wb.lastQuestions.length === 0) {
+      loadWorkbookForNewQuiz(wb);
+      return;
+    }
+    setErrorMsg('');
+    setMode(wb.mode || 'worksheet');
+    setImages(wb.images || []);
+    setActiveWorkbookId(wb.id);
+    setWorkbookTitleInput(wb.title || '');
+    setQuestions(wb.lastQuestions);
+    setUserAnswers({});
+    setWrongAnalyses({});
+    setIsReviewMode(false);
+    setReviewIndices([]);
+    setStep('quiz');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleSaveTitleEdit = async (wbId) => {
+    const trimmed = editingTitleValue.trim();
+    if (!trimmed) {
+      setEditingTitleId(null);
+      return;
+    }
+    const target = savedWorkbooks.find((w) => w.id === wbId);
+    if (target) {
+      const updated = { ...target, title: trimmed };
+      await saveWorkbookToDB(updated).catch(() => {});
+      setSavedWorkbooks((prev) => prev.map((w) => (w.id === wbId ? updated : w)));
+      if (activeWorkbookId === wbId) {
+        setWorkbookTitleInput(trimmed);
+      }
+      showToast('학습지 제목이 수정되었습니다.');
+    }
+    setEditingTitleId(null);
+  };
+
+  const handleDeleteWorkbook = async (wbId, wbTitle) => {
+    await deleteWorkbookFromDB(wbId).catch(() => {});
+    setSavedWorkbooks((prev) => prev.filter((w) => w.id !== wbId));
+    if (activeWorkbookId === wbId) {
+      setActiveWorkbookId(null);
+    }
+    showToast(`'${wbTitle}' 자료가 보관함에서 삭제되었습니다.`);
   };
 
   const generateQuiz = async () => {
@@ -455,6 +649,11 @@ export default function App() {
     setErrorMsg('');
     setIsGenerating(true);
     setLoadingStageIndex(0);
+
+    const existingWorkbook = activeWorkbookId
+      ? savedWorkbooks.find((w) => w.id === activeWorkbookId)
+      : null;
+    const previousQuestionTexts = existingWorkbook?.previousQuestionTexts || [];
 
     try {
       const imageParts = await Promise.all(
@@ -475,11 +674,16 @@ export default function App() {
         mcCount,
         saCount,
         difficulty,
-        customRequest
+        customRequest,
+        previousQuestionTexts
       );
 
       const userPrompt = `첨부된 ${images.length}장의 학습 자료 이미지를 분석하여, 총 ${totalQuestions}문항(객관식 ${mcCount}문항, 주관식 ${saCount}문항)을 '${difficulty}' 난이도로 출제해주세요.${
         customRequest.trim() ? ` 특히 다음 세부 요청사항을 반드시 반영해주세요: [${customRequest.trim()}].` : ''
+      }${
+        previousQuestionTexts.length > 0
+          ? ` 이 학습지에서 이전에 출제했던 ${previousQuestionTexts.length}개 문항과 질문 내용이나 수치가 겹치지 않도록 완전히 새로운 변형 문제로 출제해주세요.`
+          : ''
       } 기본 공식이나 단순 개념 정의를 지문에 그대로 적어주지 말고, 실험·사례·조건 적용 중심의 문제로 출제해주세요. 그림이 필요한 문제는 원본 이미지를 언급하지 말고 svgDiagram 필드에 즉석 SVG 코드를 직접 그려주세요.`;
 
       const payload = {
@@ -499,7 +703,7 @@ export default function App() {
             properties: {
               extractedTopicSummary: {
                 type: 'STRING',
-                description: '이미지에서 추출된 전체 학습 단원 및 핵심 주제 요약 (1~2문장)'
+                description: '이미지에서 추출된 전체 학습 단원 및 핵심 주제 요약 (15자 내외 간결한 제목)'
               },
               questions: {
                 type: 'ARRAY',
@@ -592,6 +796,36 @@ export default function App() {
       const parsed = JSON.parse(rawText);
       if (!parsed.questions || parsed.questions.length === 0) {
         throw new Error('문제가 생성되지 않았습니다. 이미지가 선명한지 확인 후 다시 시도해주세요.');
+      }
+
+      // IndexedDB 보관함에 자동 저장/업데이트
+      const newQuestionSummaries = parsed.questions.map((q) => q.questionText.slice(0, 120));
+      const wbId = existingWorkbook ? existingWorkbook.id : `wb-${Date.now()}`;
+      const autoTitle =
+        workbookTitleInput.trim() ||
+        existingWorkbook?.title ||
+        parsed.extractedTopicSummary ||
+        `${currentModeObj.shortTitle} 학습 자료`;
+
+      const workbookRecord = {
+        id: wbId,
+        title: autoTitle,
+        mode,
+        images,
+        updatedAt: Date.now(),
+        solveCount: (existingWorkbook?.solveCount || 0) + 1,
+        previousQuestionTexts: [...previousQuestionTexts, ...newQuestionSummaries],
+        lastQuestions: parsed.questions
+      };
+
+      try {
+        await saveWorkbookToDB(workbookRecord);
+        const updatedList = await getAllSavedWorkbooks();
+        setSavedWorkbooks(updatedList);
+        setActiveWorkbookId(wbId);
+        setWorkbookTitleInput(autoTitle);
+      } catch {
+        // 스토리지 저장 실패 시에도 문제 풀이는 정상 진행
       }
 
       setQuestions(parsed.questions);
@@ -790,10 +1024,33 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
               </p>
             </div>
           </div>
+
+          {savedWorkbooks.length > 0 && step !== 'setup' && (
+            <button
+              type="button"
+              onClick={() => setStep('setup')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold border border-indigo-200 transition-colors"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              보관함 ({savedWorkbooks.length})
+            </button>
+          )}
         </div>
       </header>
 
       <main className="max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
+        {toastMsg && (
+          <div className="mb-5 p-3.5 rounded-2xl bg-indigo-600 text-white text-xs sm:text-sm font-bold flex items-center justify-between gap-2 shadow-lg shadow-indigo-500/20">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{toastMsg}</span>
+            </div>
+            <button onClick={() => setToastMsg('')} className="p-0.5 text-indigo-200 hover:text-white">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {errorMsg && (
           <div className="mb-6 p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 flex items-start justify-between gap-3 shadow-sm">
             <div className="flex items-start gap-2.5">
@@ -811,6 +1068,150 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
 
         {step === 'setup' && (
           <div className="space-y-8">
+            {/* 내 학습지 보관함 섹션 (저장된 자료가 있을 때 표시) */}
+            {savedWorkbooks.length > 0 && (
+              <section className="bg-white rounded-3xl p-5 sm:p-6 border-2 border-indigo-100 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                  <div className="flex items-center gap-2">
+                    <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs">
+                      <FolderOpen className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+                        내 학습지 보관함
+                        <span className="ml-2 text-xs font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                          {savedWorkbooks.length}개 저장됨
+                        </span>
+                      </h2>
+                      <p className="text-[11px] text-slate-500">
+                        다시 업로드할 필요 없이 클릭 한 번으로 이전에 푼 문제와 다른 새 변형 문제를 뽑을 수 있어요.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {savedWorkbooks.map((wb) => {
+                    const wbModeObj = MODES.find((m) => m.id === wb.mode) || MODES[0];
+                    const isCurrentlyLoaded = activeWorkbookId === wb.id;
+                    const isEditing = editingTitleId === wb.id;
+                    const thumbUrl = wb.images?.[0]?.dataUrl;
+
+                    return (
+                      <div
+                        key={wb.id}
+                        className={`rounded-2xl p-3.5 border-2 transition-all flex flex-col justify-between gap-3 ${
+                          isCurrentlyLoaded
+                            ? 'border-indigo-600 bg-indigo-50/40 shadow-sm'
+                            : 'border-slate-200/80 bg-slate-50/50 hover:bg-white hover:border-indigo-300'
+                        }`}
+                      >
+                        <div className="flex items-start gap-3">
+                          {thumbUrl && (
+                            <div className="w-14 h-14 rounded-xl bg-white border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
+                              <img
+                                src={thumbUrl}
+                                alt={wb.title}
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                          )}
+
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-1 mb-1">
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-600">
+                                {wbModeObj.shortTitle} · {wb.images?.length || 1}장
+                              </span>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingTitleId(wb.id);
+                                    setEditingTitleValue(wb.title);
+                                  }}
+                                  title="제목 수정"
+                                  className="p-1 text-slate-400 hover:text-indigo-600 rounded"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteWorkbook(wb.id, wb.title)}
+                                  title="보관함에서 삭제"
+                                  className="p-1 text-slate-400 hover:text-rose-600 rounded"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isEditing ? (
+                              <div className="flex items-center gap-1.5 my-1">
+                                <input
+                                  type="text"
+                                  value={editingTitleValue}
+                                  onChange={(e) => setEditingTitleValue(e.target.value)}
+                                  onKeyDown={(e) => e.key === 'Enter' && handleSaveTitleEdit(wb.id)}
+                                  className="w-full px-2 py-1 text-xs font-bold border border-indigo-400 rounded-lg bg-white focus:outline-none"
+                                  autoFocus
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveTitleEdit(wb.id)}
+                                  className="px-2 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-bold shrink-0"
+                                >
+                                  저장
+                                </button>
+                              </div>
+                            ) : (
+                              <h3 className="text-sm font-extrabold text-slate-900 truncate">
+                                {wb.title}
+                              </h3>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-slate-500">
+                              <span className="inline-flex items-center gap-1">
+                                <Layers className="w-3 h-3 text-indigo-500" />
+                                누적 {wb.previousQuestionTexts?.length || 0}문항 출제됨
+                              </span>
+                              <span>·</span>
+                              <span className="inline-flex items-center gap-1">
+                                <Clock className="w-3 h-3" />
+                                {formatKoreanDate(wb.updatedAt)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-200/60">
+                          <button
+                            type="button"
+                            onClick={() => replaySavedQuestions(wb)}
+                            className="py-2 px-2.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-xs font-bold flex items-center justify-center gap-1 transition-colors"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
+                            방금 푼 문제 다시 풀기
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => loadWorkbookForNewQuiz(wb)}
+                            className={`py-2 px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
+                              isCurrentlyLoaded
+                                ? 'bg-indigo-700 text-white shadow-xs'
+                                : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs'
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            새 변형 문제 뽑기
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
             <section>
               <div className="flex items-center justify-between mb-3.5">
                 <h2 className="text-base sm:text-lg font-bold text-slate-800 flex items-center gap-2">
@@ -875,15 +1276,43 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
                   </span>
                 </h2>
 
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 shadow-sm transition-colors"
-                >
-                  <Upload className="w-4 h-4" />
-                  파일 추가
-                </button>
+                <div className="flex items-center gap-2">
+                  {images.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearCurrentSetup}
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-slate-200 transition-colors"
+                    >
+                      선택 비우기
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 shadow-sm transition-colors"
+                  >
+                    <Upload className="w-4 h-4" />
+                    파일 추가
+                  </button>
+                </div>
               </div>
+
+              {activeWorkbookObj && (
+                <div className="mb-4 p-3.5 rounded-2xl bg-indigo-50/90 border border-indigo-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-indigo-900">
+                    <span className="font-extrabold">📂 보관함 자료 불러옴:</span>{' '}
+                    <strong>{activeWorkbookObj.title}</strong> (기존 출제{' '}
+                    {activeWorkbookObj.previousQuestionTexts?.length || 0}문항과 겹치지 않게 새 문제를 출제합니다)
+                  </div>
+                  <button
+                    type="button"
+                    onClick={clearCurrentSetup}
+                    className="text-[11px] font-bold text-indigo-700 underline hover:text-indigo-900"
+                  >
+                    새 학습지 올리기
+                  </button>
+                </div>
+              )}
 
               <input
                 ref={fileInputRef}
@@ -919,105 +1348,122 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
                     학습지, 교과서 페이지, 필기노트 이미지를 드래그하거나 클릭하여 업로드하세요
                   </p>
                   <p className="text-xs text-slate-500">
-                    여러 장의 이미지를 한 번에 올릴 수 있습니다 (JPG, PNG, WEBP 지원)
+                    출제하면 보관함에 자동 저장되어 다음번엔 업로드 없이 새 변형 문제를 뽑을 수 있어요!
                   </p>
                 </div>
               ) : (
-                <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setIsDragging(true);
-                  }}
-                  onDragLeave={() => setIsDragging(false)}
-                  onDrop={handleDrop}
-                  className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4 p-3 rounded-2xl transition-colors ${
-                    isDragging ? 'bg-indigo-50/70 ring-2 ring-indigo-400' : 'bg-slate-50/70'
-                  }`}
-                >
-                  {images.map((img, index) => (
-                    <div
-                      key={img.id}
-                      className="group relative bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm flex flex-col"
-                    >
-                      <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden flex items-center justify-center">
-                        <img
-                          src={img.dataUrl}
-                          alt={img.name}
-                          style={{ transform: `rotate(${img.rotation}deg)` }}
-                          className="w-full h-full object-contain transition-transform duration-300"
-                        />
-                        <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-slate-900/70 text-white text-[10px] font-bold">
-                          #{index + 1}
-                        </span>
-
-                        <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPreviewModal({
-                                dataUrl: img.dataUrl,
-                                rotation: img.rotation,
-                                scale: 1
-                              })
-                            }
-                            title="크게 보기"
-                            className="p-2 rounded-lg bg-white/90 text-slate-800 hover:bg-white shadow"
-                          >
-                            <ZoomIn className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => rotateImage(img.id)}
-                            title="90도 회전"
-                            className="p-2 rounded-lg bg-white/90 text-slate-800 hover:bg-white shadow"
-                          >
-                            <RotateCw className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removeImage(img.id)}
-                            title="삭제"
-                            className="p-2 rounded-lg bg-rose-500 text-white hover:bg-rose-600 shadow"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="px-2.5 py-2 flex items-center justify-between border-t border-slate-100 bg-white">
-                        <span className="text-[11px] text-slate-500 truncate max-w-[90px]">
-                          {img.name}
-                        </span>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => rotateImage(img.id)}
-                            className="p-1 text-slate-500 hover:text-indigo-600 rounded"
-                            title="회전"
-                          >
-                            <RotateCw className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removeImage(img.id)}
-                            className="p-1 text-slate-500 hover:text-rose-600 rounded"
-                            title="삭제"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="aspect-[4/3] rounded-xl border-2 border-dashed border-slate-300 hover:border-indigo-400 hover:bg-white flex flex-col items-center justify-center gap-1.5 text-slate-500 hover:text-indigo-600 transition-colors"
+                <div className="space-y-4">
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDragging(true);
+                    }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={handleDrop}
+                    className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4 p-3 rounded-2xl transition-colors ${
+                      isDragging ? 'bg-indigo-50/70 ring-2 ring-indigo-400' : 'bg-slate-50/70'
+                    }`}
                   >
-                    <Plus className="w-6 h-6" />
-                    <span className="text-xs font-semibold">페이지 추가</span>
-                  </button>
+                    {images.map((img, index) => (
+                      <div
+                        key={img.id}
+                        className="group relative bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm flex flex-col"
+                      >
+                        <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden flex items-center justify-center">
+                          <img
+                            src={img.dataUrl}
+                            alt={img.name}
+                            style={{ transform: `rotate(${img.rotation}deg)` }}
+                            className="w-full h-full object-contain transition-transform duration-300"
+                          />
+                          <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-slate-900/70 text-white text-[10px] font-bold">
+                            #{index + 1}
+                          </span>
+
+                          <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewModal({
+                                  dataUrl: img.dataUrl,
+                                  rotation: img.rotation,
+                                  scale: 1
+                                })
+                              }
+                              title="크게 보기"
+                              className="p-2 rounded-lg bg-white/90 text-slate-800 hover:bg-white shadow"
+                            >
+                              <ZoomIn className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => rotateImage(img.id)}
+                              title="90도 회전"
+                              className="p-2 rounded-lg bg-white/90 text-slate-800 hover:bg-white shadow"
+                            >
+                              <RotateCw className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeImage(img.id)}
+                              title="삭제"
+                              className="p-2 rounded-lg bg-rose-500 text-white hover:bg-rose-600 shadow"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="px-2.5 py-2 flex items-center justify-between border-t border-slate-100 bg-white">
+                          <span className="text-[11px] text-slate-500 truncate max-w-[90px]">
+                            {img.name}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => rotateImage(img.id)}
+                              className="p-1 text-slate-500 hover:text-indigo-600 rounded"
+                              title="회전"
+                            >
+                              <RotateCw className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeImage(img.id)}
+                              className="p-1 text-slate-500 hover:text-rose-600 rounded"
+                              title="삭제"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="aspect-[4/3] rounded-xl border-2 border-dashed border-slate-300 hover:border-indigo-400 hover:bg-white flex flex-col items-center justify-center gap-1.5 text-slate-500 hover:text-indigo-600 transition-colors"
+                    >
+                      <Plus className="w-6 h-6" />
+                      <span className="text-xs font-semibold">페이지 추가</span>
+                    </button>
+                  </div>
+
+                  {/* 보관함 저장용 제목 입력 칸 */}
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 bg-slate-50 p-3.5 rounded-2xl border border-slate-200/80">
+                    <label className="text-xs font-bold text-slate-700 shrink-0 flex items-center gap-1.5">
+                      <FolderOpen className="w-4 h-4 text-indigo-600" />
+                      보관함 저장 제목:
+                    </label>
+                    <input
+                      type="text"
+                      value={workbookTitleInput}
+                      onChange={(e) => setWorkbookTitleInput(e.target.value)}
+                      placeholder="비워두면 AI가 단원명을 분석해 자동으로 제목을 지어줍니다 (예: 중2 과학 전기 프린트)"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm font-medium focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
                 </div>
               )}
             </section>
@@ -1208,7 +1654,9 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
                 <Sparkles className="w-5 h-5" />
                 {images.length === 0
                   ? '학습 자료 이미지를 먼저 업로드해주세요'
-                  : `${currentModeObj.title}로 ${totalQuestions}문제 출제하기`}
+                  : activeWorkbookObj
+                  ? `'${activeWorkbookObj.title}'로 새 변형 ${totalQuestions}문제 출제하기`
+                  : `${currentModeObj.title}로 ${totalQuestions}문제 출제 & 보관함 저장`}
               </button>
             </div>
           </div>
@@ -1222,18 +1670,23 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
                   type="button"
                   onClick={() => setStep('setup')}
                   className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors"
-                  title="자료 설정으로 돌아가기"
+                  title="자료 설정 및 보관함으로 돌아가기"
                 >
                   <ChevronLeft className="w-5 h-5" />
                 </button>
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
                       {isReviewMode ? '오답 노트 집중 복습' : currentModeObj.title}
                     </span>
                     <span className="text-xs font-semibold text-slate-500">
                       난이도: {difficulty}
                     </span>
+                    {activeWorkbookObj && (
+                      <span className="text-xs font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                        보관함 저장됨
+                      </span>
+                    )}
                   </div>
                   <h2 className="text-base sm:text-lg font-bold text-slate-800 mt-1">
                     {isReviewMode
@@ -1415,12 +1868,22 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
                         틀린 문제만 다시 풀기 ({wrongCount}문항)
                       </button>
                     )}
+                    {images.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={generateQuiz}
+                        className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        같은 학습지로 새 변형 문제 뽑기
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setStep('setup')}
                       className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors"
                     >
-                      새 자료로 문제 출제하기
+                      보관함 / 새 자료로 이동
                     </button>
                   </div>
                 </div>
