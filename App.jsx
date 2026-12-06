@@ -574,7 +574,7 @@ export default function App() {
         }
       };
 
-      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`;
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent`;
       const result = await fetchWithRetry(apiUrl, {
         method: 'POST',
         headers: {
@@ -703,7 +703,7 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
         }
       };
 
-      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`;
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent`;
       const result = await fetchWithRetry(apiUrl, {
         method: 'POST',
         headers: {
