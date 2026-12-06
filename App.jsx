@@ -1768,4 +1768,4 @@ ${q.type === 'multiple_choice' && q.options?.length ? `[선택지]: ${q.options.
       )}
     </div>
   );
-}
+                    }
